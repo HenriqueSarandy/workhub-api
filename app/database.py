@@ -105,7 +105,9 @@ def connect() -> sqlite3.Connection:
     """Abre uma conexão nova (uma por requisição). Os PRAGMAs valem só para esta conexão,
     exceto o journal_mode=WAL, que fica gravado no arquivo do banco."""
     # isolation_level=None: autocommit; as transações são abertas manualmente (BEGIN IMMEDIATE).
-    conn = sqlite3.connect(db_path(), timeout=5, isolation_level=None)
+    # check_same_thread=False: o FastAPI abre e fecha a dependência get_db em threads diferentes do pool;
+    # a conexão continua sendo de uma única requisição, nunca usada por duas threads ao mesmo tempo.
+    conn = sqlite3.connect(db_path(), timeout=5, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")  # espera até 5 s por um lock em vez de falhar na hora
     conn.execute("PRAGMA journal_mode = WAL")  # leitores não bloqueiam o escritor
