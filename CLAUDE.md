@@ -117,7 +117,7 @@ Os testes de integração do front (`../workhub-front/js/tests.js`, página `tes
 
 ## Comandos
 
-> A API ainda não foi implementada. Estes são os comandos previstos para quando existir. Estrutura sugerida: `app/main.py` (instância `app`), `tests/` (pytest), `requirements.txt`.
+> Estrutura: `app/main.py` (rotas, instância `app`, tratamento de erros), `app/db.py` (SQLite, tabelas, conexão), `tests/` (pytest), `requirements.txt`. O banco é o arquivo `workhub.db` na raiz (ignorado pelo Git); use a variável de ambiente `WORKHUB_DB` para apontar para outro arquivo (os testes fazem isso).
 
 Todos a partir da pasta `workhub-api`, no PowerShell:
 
@@ -126,8 +126,7 @@ Todos a partir da pasta `workhub-api`, no PowerShell:
 .\.venv\Scripts\Activate.ps1
 
 # 2) Instalar dependências
-pip install fastapi "uvicorn[standard]" pytest httpx
-pip freeze > requirements.txt     # depois de instalar, para registrar as versões
+pip install -r requirements.txt
 
 # 3) Rodar a API em http://localhost:8000 (docs em /docs)
 uvicorn app.main:app --reload --port 8000
