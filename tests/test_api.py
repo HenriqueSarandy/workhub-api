@@ -34,6 +34,11 @@ def cenario(client):
     return {"unidade": u, "sala": sala, "off": off, "cliente": cli, "dia": 30}
 
 
+def test_health(client):
+    r = client.get("/health")
+    assert (r.status_code, r.json()) == (200, {"status": "ok"})
+
+
 # ---------------- Cadastros ----------------
 def test_cadastros(client):
     r = client.post("/unidades", json={"nome": "Centro", "endereco": "Rua A", "cidade": "SP"})
@@ -208,7 +213,7 @@ def test_cancelamento_e_novo_agendamento(client, cenario):
 def test_reserva_vencida_vira_realizada(client, cenario, monkeypatch):
     c, s = cenario, slot(cenario["dia"], 10)
     res = post_reserva(client, c["cliente"]["id"], c["sala"]["id"], s).json()
-    import app.db as db
+    import app.database as db
 
     futuro = datetime.now() + timedelta(days=cenario["dia"] + 1)
     monkeypatch.setattr(db, "agora", lambda: futuro)

@@ -117,7 +117,7 @@ Os testes de integração do front (`../workhub-front/js/tests.js`, página `tes
 
 ## Comandos
 
-> Estrutura: `app/main.py` (rotas, instância `app`, tratamento de erros), `app/db.py` (SQLite, tabelas, conexão), `tests/` (pytest), `requirements.txt`. O banco é o arquivo `workhub.db` na raiz (ignorado pelo Git); use a variável de ambiente `WORKHUB_DB` para apontar para outro arquivo (os testes fazem isso).
+> Estrutura: `app/main.py` (instância `app`, CORS, registro dos routers), `app/database.py` (SQLite, tabelas, conexão), `app/schemas.py` (modelos de resposta), `app/errors.py` (tratador de erros `{"detail": "..."}`), `app/utils.py` (validação, datas, transação), `app/routers/` (um arquivo por assunto, incluindo `GET /health`), `tests/` (pytest), `requirements.txt`. O banco é o arquivo `workhub.db` na raiz (ignorado pelo Git); use a variável de ambiente `WORKHUB_DB` para apontar para outro arquivo (os testes fazem isso).
 
 Todos a partir da pasta `workhub-api`, no PowerShell:
 
