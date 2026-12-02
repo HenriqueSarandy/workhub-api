@@ -85,10 +85,10 @@ def periodo_sql(inicio: Optional[datetime], fim: Optional[datetime]) -> tuple[st
     """Reserva entra se fim_reserva > inicio e inicio_reserva < fim (cada limite só se informado)."""
     sql, params = "", []
     if inicio:
-        sql += " AND fim_n > ?"
+        sql += " AND fim > ?"
         params.append(norm(inicio))
     if fim:
-        sql += " AND ini_n < ?"
+        sql += " AND inicio < ?"
         params.append(norm(fim))
     return sql, params
 
@@ -140,4 +140,4 @@ def codigo_reserva(id_: int) -> str:
 
 
 def buscar_reserva(conn: sqlite3.Connection, id_: int) -> Optional[sqlite3.Row]:
-    return conn.execute("SELECT * FROM reservas WHERE id = ?", (id_,)).fetchone()
+    return conn.execute("SELECT * FROM reserva WHERE id = ?", (id_,)).fetchone()

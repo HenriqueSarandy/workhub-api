@@ -112,12 +112,12 @@ Os testes de integração do front (`../workhub-front/js/tests.js`, página `tes
   10. 422 `A sala comporta no máximo {capacidade} pessoas.`
   11. 409 `Conflito de horário: já existe uma reserva ativa para esta sala no período solicitado.`
   - Em caso de sucesso: `status: AGENDADA`, `criado_em` = agora, `cancelado_em: null`; guarde a chave de idempotência apontando para a reserva criada.
-  - Armazene `inicio` e `fim` exatamente como recebidos (mesmo formato na resposta).
+  - `inicio` e `fim` são gravados normalizados (`YYYY-MM-DDTHH:MM:SS`, sem fuso), pois o CHECK `fim > inicio`, o trigger e o índice comparam texto direto no SQL. O front já envia esse formato, então a resposta é idêntica ao que ele mandou.
 - IDs do caminho que não são números (ex.: `/reservas/abc`) caem em "rota não encontrada" (404) no mock, não em 422.
 
 ## Comandos
 
-> Estrutura: `app/main.py` (instância `app`, CORS, registro dos routers), `app/database.py` (SQLite, tabelas, conexão), `app/schemas.py` (modelos de resposta), `app/errors.py` (tratador de erros `{"detail": "..."}`), `app/utils.py` (validação, datas, transação), `app/routers/` (um arquivo por assunto, incluindo `GET /health`), `tests/` (pytest), `requirements.txt`. O banco é o arquivo `workhub.db` na raiz (ignorado pelo Git); use a variável de ambiente `WORKHUB_DB` para apontar para outro arquivo (os testes fazem isso).
+> Estrutura: `app/main.py` (instância `app`, CORS, registro dos routers), `app/database.py` (SQLite: tabelas `unidade`, `sala`, `cliente`, `reserva` com CHECKs, UNIQUEs, chaves estrangeiras, índice e trigger anti-sobreposição; uma conexão por requisição com `foreign_keys=ON`, `busy_timeout=5000` e WAL; as tabelas são criadas ao subir a API), `seed.py` (unidades, salas e clientes do `mock-data.js`), `app/schemas.py` (modelos de resposta), `app/errors.py` (tratador de erros `{"detail": "..."}`), `app/utils.py` (validação, datas, transação), `app/routers/` (um arquivo por assunto, incluindo `GET /health`), `tests/` (pytest), `requirements.txt`. O banco é o arquivo `workhub.db` na raiz (ignorado pelo Git); use a variável de ambiente `WORKHUB_DB` para apontar para outro arquivo (os testes fazem isso).
 
 Todos a partir da pasta `workhub-api`, no PowerShell:
 
@@ -128,7 +128,10 @@ Todos a partir da pasta `workhub-api`, no PowerShell:
 # 2) Instalar dependências
 pip install -r requirements.txt
 
-# 3) Rodar a API em http://localhost:8000 (docs em /docs)
+# 3a) Popular o banco com os dados do mock (opcional; pode repetir sem duplicar)
+python seed.py
+
+# 3b) Rodar a API em http://localhost:8000 (docs em /docs)
 uvicorn app.main:app --reload --port 8000
 
 # 4) Rodar os testes automatizados

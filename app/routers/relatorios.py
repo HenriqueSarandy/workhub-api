@@ -19,9 +19,9 @@ def relatorio_reservas(
     conn: sqlite3.Connection = Depends(get_db),
 ):
     filtro, params = periodo_sql(parse_dt(q(inicio)), parse_dt(q(fim)))
-    reservas = conn.execute(f"SELECT * FROM reservas WHERE 1 = 1{filtro}", params).fetchall()
+    reservas = conn.execute(f"SELECT * FROM reserva WHERE 1 = 1{filtro}", params).fetchall()
     salas = conn.execute(
-        "SELECT s.id, s.nome, u.nome AS unidade_nome FROM salas s LEFT JOIN unidades u ON u.id = s.unidade_id"
+        "SELECT s.id, s.nome, u.nome AS unidade_nome FROM sala s LEFT JOIN unidade u ON u.id = s.unidade_id"
         " ORDER BY s.id"
     ).fetchall()
     linhas = []
@@ -29,7 +29,7 @@ def relatorio_reservas(
         rs = [r for r in reservas if r["sala_id"] == s["id"]]
         ativas = [r for r in rs if r["status"] != "CANCELADA"]
         horas = sum(
-            (datetime.fromisoformat(r["fim_n"]) - datetime.fromisoformat(r["ini_n"])).total_seconds() / 3600
+            (datetime.fromisoformat(r["fim"]) - datetime.fromisoformat(r["inicio"])).total_seconds() / 3600
             for r in ativas
         )
         linhas.append(

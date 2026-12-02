@@ -1,4 +1,8 @@
-"""Acesso ao SQLite: caminho do banco, criação das tabelas e conexão por requisição."""
+"""Banco SQLite: esquema, conexão por requisição e criação automática das tabelas.
+
+Datas ficam como texto ISO sem fuso no formato fixo YYYY-MM-DDTHH:MM:SS, o que permite
+comparar com < e > direto no SQL (CHECK, TRIGGER e índice dependem disso).
+"""
 import os
 import sqlite3
 from datetime import datetime
@@ -6,49 +10,81 @@ from pathlib import Path
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "workhub.db"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS unidades (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    nome TEXT NOT NULL,
-    nome_lower TEXT NOT NULL UNIQUE,
+MSG_CONFLITO = "Conflito de horário: já existe uma reserva ativa para esta sala no período solicitado."
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS unidade (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome     TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(trim(nome)) > 0),
     endereco TEXT NOT NULL,
-    cidade TEXT NOT NULL
+    cidade   TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS salas (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    unidade_id INTEGER NOT NULL REFERENCES unidades(id),
-    nome TEXT NOT NULL,
-    capacidade INTEGER NOT NULL,
-    situacao TEXT NOT NULL,
-    descricao TEXT NOT NULL DEFAULT ''
+
+CREATE TABLE IF NOT EXISTS sala (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    unidade_id INTEGER NOT NULL REFERENCES unidade(id),
+    nome       TEXT NOT NULL,
+    capacidade INTEGER NOT NULL CHECK (capacidade > 0),
+    situacao   TEXT NOT NULL DEFAULT 'DISPONIVEL' CHECK (situacao IN ('DISPONIVEL', 'INDISPONIVEL')),
+    descricao  TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS clientes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    nome TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
-    telefone TEXT NOT NULL DEFAULT '',
+
+CREATE TABLE IF NOT EXISTS cliente (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome      TEXT NOT NULL,
+    email     TEXT NOT NULL UNIQUE,  -- sempre gravado em minúsculas pela API
+    telefone  TEXT NOT NULL DEFAULT '',
     documento TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS reservas (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    codigo TEXT NOT NULL DEFAULT '',
-    cliente_id INTEGER NOT NULL REFERENCES clientes(id),
-    sala_id INTEGER NOT NULL REFERENCES salas(id),
-    inicio TEXT NOT NULL,      -- como recebido do cliente
-    fim TEXT NOT NULL,         -- como recebido do cliente
-    ini_n TEXT NOT NULL,       -- normalizado (YYYY-MM-DDTHH:MM:SS) para comparar
-    fim_n TEXT NOT NULL,
-    participantes INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    criado_em TEXT NOT NULL,
-    cancelado_em TEXT
+
+CREATE TABLE IF NOT EXISTS reserva (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo          TEXT NOT NULL DEFAULT '',
+    cliente_id      INTEGER NOT NULL REFERENCES cliente(id),
+    sala_id         INTEGER NOT NULL REFERENCES sala(id),
+    inicio          TEXT NOT NULL,
+    fim             TEXT NOT NULL,
+    participantes   INTEGER NOT NULL CHECK (participantes > 0),
+    status          TEXT NOT NULL DEFAULT 'AGENDADA' CHECK (status IN ('AGENDADA', 'REALIZADA', 'CANCELADA')),
+    idempotency_key TEXT UNIQUE,  -- NULL é permitido várias vezes; chaves preenchidas são únicas
+    criado_em       TEXT NOT NULL,
+    cancelado_em    TEXT,
+    CHECK (fim > inicio)
 );
-CREATE INDEX IF NOT EXISTS idx_reservas_sala ON reservas(sala_id, ini_n, fim_n);
-CREATE INDEX IF NOT EXISTS idx_reservas_cliente ON reservas(cliente_id);
-CREATE TABLE IF NOT EXISTS idempotency (
-    chave TEXT PRIMARY KEY,
-    reserva_id INTEGER NOT NULL REFERENCES reservas(id)
-);
+
+CREATE INDEX IF NOT EXISTS idx_reserva_sala_periodo ON reserva (sala_id, inicio, fim);
+CREATE INDEX IF NOT EXISTS idx_reserva_cliente ON reserva (cliente_id);
+
+-- Última linha de defesa contra reservas sobrepostas (a API também checa antes, para dar a mensagem certa).
+-- Intervalos [inicio, fim): reservas que apenas encostam não se sobrepõem.
+CREATE TRIGGER IF NOT EXISTS trg_reserva_sem_sobreposicao_insert
+BEFORE INSERT ON reserva
+WHEN NEW.status != 'CANCELADA'
+BEGIN
+    SELECT RAISE(ABORT, '{MSG_CONFLITO}')
+    WHERE EXISTS (
+        SELECT 1 FROM reserva r
+        WHERE r.sala_id = NEW.sala_id
+          AND r.status != 'CANCELADA'
+          AND r.inicio < NEW.fim
+          AND NEW.inicio < r.fim
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_reserva_sem_sobreposicao_update
+BEFORE UPDATE OF sala_id, inicio, fim, status ON reserva
+WHEN NEW.status != 'CANCELADA'
+BEGIN
+    SELECT RAISE(ABORT, '{MSG_CONFLITO}')
+    WHERE EXISTS (
+        SELECT 1 FROM reserva r
+        WHERE r.id != NEW.id
+          AND r.sala_id = NEW.sala_id
+          AND r.status != 'CANCELADA'
+          AND r.inicio < NEW.fim
+          AND NEW.inicio < r.fim
+    );
+END;
 """
 
 
@@ -66,29 +102,33 @@ def agora_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
+    """Abre uma conexão nova (uma por requisição). Os PRAGMAs valem só para esta conexão,
+    exceto o journal_mode=WAL, que fica gravado no arquivo do banco."""
     # isolation_level=None: autocommit; as transações são abertas manualmente (BEGIN IMMEDIATE).
-    conn = sqlite3.connect(db_path(), timeout=30, isolation_level=None)
+    conn = sqlite3.connect(db_path(), timeout=5, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")  # espera até 5 s por um lock em vez de falhar na hora
+    conn.execute("PRAGMA journal_mode = WAL")  # leitores não bloqueiam o escritor
+    conn.execute("PRAGMA foreign_keys = ON")  # SQLite não verifica chaves estrangeiras por padrão
     return conn
 
 
 def init_db() -> None:
+    """Cria as tabelas, índices e triggers se ainda não existirem (chamado ao subir a API)."""
     conn = connect()
     try:
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
     finally:
         conn.close()
 
 
 def get_db():
-    """Dependência do FastAPI: abre a conexão, atualiza status vencidos e fecha ao final."""
+    """Dependência do FastAPI: uma conexão por requisição, fechada ao final."""
     conn = connect()
     try:
         # AGENDADA cujo fim já passou vira REALIZADA (igual ao mock).
         conn.execute(
-            "UPDATE reservas SET status = 'REALIZADA' WHERE status = 'AGENDADA' AND fim_n < ?",
+            "UPDATE reserva SET status = 'REALIZADA' WHERE status = 'AGENDADA' AND fim < ?",
             (agora_iso(),),
         )
         yield conn
