@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .database import init_db
 from .errors import registrar_handlers
+from .frontend import montar_front
 from .routers import clientes, health, relatorios, reservas, salas, unidades
 
 ORIGENS = ["http://127.0.0.1:5500", "http://localhost:5500"]
@@ -33,3 +34,5 @@ registrar_handlers(app)
 
 for r in (health, unidades, salas, clientes, reservas, relatorios):
     app.include_router(r.router)
+
+montar_front(app)  # por último: o front fica em /app e não interfere nas rotas da API

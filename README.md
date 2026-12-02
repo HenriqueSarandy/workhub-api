@@ -59,7 +59,17 @@ $env:WORKHUB_DB = "C:\caminho\outro.db"
 Invoke-RestMethod http://localhost:8000/health
 ```
 
-### Usando com o front-end
+### Front-end servido pela própria API
+
+Se a pasta do front (`workhub-front`) estiver ao lado da pasta da API, a API já entrega o site. Com ela rodando, abra:
+
+- <http://localhost:8000/> — redireciona para o site já no modo "API real" (`?api=real`, que o navegador guarda);
+- <http://localhost:8000/app/testes.html> — os 20 testes de integração;
+- `/app/reservar.html` e `/app/admin.html` — reserva e painel.
+
+Não precisa de Live Server nem de CORS, porque o site e a API ficam na mesma origem. Arquivos ocultos da pasta (`.git`, `.env`) nunca são entregues. Para usar outra pasta, defina `WORKHUB_FRONT`. Se a pasta não existir, a API sobe normalmente, sem o site.
+
+### Usando o front com Live Server (alternativa)
 
 1. Abra a pasta `workhub-front` no VS Code e abra `testes.html` com o **Live Server** (porta 5500).
 2. Acrescente `?api=real` ao endereço: `http://127.0.0.1:5500/testes.html?api=real`.
@@ -237,6 +247,7 @@ app/main.py        Instância FastAPI, CORS, criação das tabelas ao subir
 app/database.py    Esquema SQLite, conexão por requisição, trigger e índice
 app/routers/       Uma rota por assunto: unidades, salas, clientes, reservas, relatórios, health
 app/schemas.py     Modelos de resposta
+app/frontend.py    Serve o front (../workhub-front) em /app
 app/errors.py      Erros sempre como {"detail": "..."}
 app/utils.py       Validação, datas e transação (BEGIN IMMEDIATE)
 seed.py            Dados iniciais (unidades, salas e clientes)
