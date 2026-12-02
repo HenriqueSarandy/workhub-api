@@ -134,5 +134,8 @@ def criar_reserva(
         # Trigger de sobreposição disparou (corrida que escapou da checagem acima).
         if MSG_CONFLITO in str(e):
             raise erro(409, MSG_CONFLITO)
+        # UNIQUE da idempotency_key recusou (a mesma chave foi gravada por outra requisição).
+        if "idempotency_key" in str(e):
+            raise erro(409, "Já existe uma reserva com esta chave de idempotência.")
         raise
     return JSONResponse(reserva_dict(row), status_code=201)
