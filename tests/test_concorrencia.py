@@ -1,7 +1,6 @@
-"""Concorrência com a API rodando de verdade (uvicorn em outro processo, banco temporário próprio)."""
+"""Concorrência com a API rodando de verdade (uvicorn em outro processo, no banco de testes)."""
 import os
 import socket
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -12,6 +11,8 @@ from uuid import uuid4
 
 import httpx
 import pytest
+
+from app.database import connect
 
 from tests.test_api import slot
 
@@ -27,15 +28,14 @@ def porta_livre() -> int:
 
 
 @pytest.fixture()
-def api(tmp_path):
-    """Sobe a API de verdade num banco SQLite temporário e devolve (url, caminho_do_banco)."""
-    banco = tmp_path / "concorrencia.db"
+def api(banco):
+    """Sobe a API de verdade (uvicorn) apontando para o banco de testes, já vazio, e devolve a URL."""
     porta = porta_livre()
     url = f"http://127.0.0.1:{porta}"
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(porta), "--log-level", "warning"],
         cwd=RAIZ,
-        env={**os.environ, "WORKHUB_DB": str(banco)},
+        env={**os.environ},  # DATABASE_URL já aponta para o banco de testes (conftest)
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -48,7 +48,7 @@ def api(tmp_path):
                 time.sleep(0.1)
         else:
             pytest.fail("A API não subiu a tempo.")
-        yield url, banco
+        yield url
     finally:
         proc.terminate()
         proc.wait(timeout=10)
@@ -77,13 +77,16 @@ def disparar(url: str, corpo_por_thread, chave_por_thread):
         return list(pool.map(tentar, range(THREADS)))
 
 
-def contar(banco: Path) -> int:
-    with sqlite3.connect(banco) as c:
-        return c.execute("SELECT COUNT(*) FROM reserva").fetchone()[0]
+def contar() -> int:
+    conn = connect()
+    try:
+        return conn.execute("SELECT COUNT(*) AS n FROM reserva").fetchone()["n"]
+    finally:
+        conn.close()
 
 
 def test_20_threads_mesmo_horario_so_uma_confirmada(api):
-    url, banco = api
+    url = api
     ids = preparar(url)
     s = slot(30, 10, 2)
     corpo = {**ids, **s, "participantes": 2}
@@ -95,12 +98,12 @@ def test_20_threads_mesmo_horario_so_uma_confirmada(api):
     for r in respostas:
         if r.status_code == 409:
             assert r.json() == {"detail": CONFLITO}
-    assert contar(banco) == 1
+    assert contar() == 1
     assert len(httpx.get(f"{url}/reservas").json()) == 1
 
 
 def test_20_threads_horarios_diferentes_todas_confirmadas(api):
-    url, banco = api
+    url = api
     ids = preparar(url)
     # 20 blocos de 1 h que apenas encostam entre si, em dias diferentes: nenhuma conflita.
     respostas = disparar(
@@ -109,11 +112,11 @@ def test_20_threads_horarios_diferentes_todas_confirmadas(api):
         lambda i: str(uuid4()),
     )
     assert [r.status_code for r in respostas] == [201] * THREADS
-    assert contar(banco) == THREADS
+    assert contar() == THREADS
 
 
 def test_20_threads_mesma_idempotency_key_cria_uma_reserva(api):
-    url, banco = api
+    url = api
     ids = preparar(url)
     corpo = {**ids, **slot(30, 10, 2), "participantes": 2}
 
@@ -122,4 +125,4 @@ def test_20_threads_mesma_idempotency_key_cria_uma_reserva(api):
     codigos = sorted(r.status_code for r in respostas)
     assert codigos == [200] * (THREADS - 1) + [201], codigos
     assert len({r.json()["id"] for r in respostas}) == 1  # todas devolvem a mesma reserva
-    assert contar(banco) == 1
+    assert contar() == 1

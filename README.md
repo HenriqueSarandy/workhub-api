@@ -2,7 +2,7 @@
 
 API REST do sistema de reservas de salas de reunião da **WorkHub**. Permite cadastrar unidades, salas e clientes, reservar salas sem conflito de horário, cancelar reservas, consultar salas disponíveis e gerar um relatório de ocupação.
 
-- **Stack:** Python 3.11+, FastAPI e SQLite (sem servidor de banco para instalar).
+- **Stack:** Python 3.11+, FastAPI e PostgreSQL (hospedado no [Neon](https://neon.com)), acessado com `psycopg` 3 e `psycopg_pool`.
 - **Front-end:** [workhub-front](https://github.com/HenriqueSarandy/workhub-front), que também funciona como suíte de testes de integração (`testes.html?api=real`).
 - **Idioma do domínio:** português. Rotas, campos, mensagens de erro e status.
 - **Documentação interativa:** com a API rodando, abra <http://localhost:8000/docs>.
@@ -33,27 +33,32 @@ Se o PowerShell bloquear o script de ativação, libere uma vez com `Set-Executi
 pip install -r requirements.txt
 ```
 
-**4. (Opcional) Popule o banco com dados de exemplo**
+**4. Configure o banco (arquivo `.env`)**
+
+Copie `.env.example` para `.env` e preencha as connection strings do Neon (o `.env` é ignorado pelo Git, nunca o envie ao GitHub):
+
+```
+DATABASE_URL=postgresql://...        # banco usado pela API
+TEST_DATABASE_URL=postgresql://...   # banco SEPARADO (branch dev), usado só pelo pytest
+```
+
+**5. (Opcional) Popule o banco com dados de exemplo**
 
 ```powershell
 python seed.py
 ```
 
-Cria 3 unidades, 6 salas e 6 clientes, os mesmos do mock do front. Pode ser repetido sem duplicar nada.
+Cria 3 unidades, 6 salas e 6 clientes, os mesmos do mock do front. Pode ser repetido sem duplicar nada. Para **apagar tudo** (inclusive reservas) e recriar os dados de exemplo: `python seed.py --reset`.
 
-**5. Rode a API**
+**6. Rode a API**
 
 ```powershell
 uvicorn app.main:app --reload --port 8000
 ```
 
-A API fica em <http://localhost:8000>. O banco é o arquivo `workhub.db`, criado automaticamente na primeira execução (as tabelas, o índice e o trigger também). Para usar outro arquivo, defina a variável `WORKHUB_DB`:
+A API fica em <http://localhost:8000>. As tabelas, índices e a exclusion constraint são criados automaticamente ao subir (a extensão `btree_gist` também).
 
-```powershell
-$env:WORKHUB_DB = "C:\caminho\outro.db"
-```
-
-**6. Teste se está no ar**
+**7. Teste se está no ar**
 
 ```powershell
 Invoke-RestMethod http://localhost:8000/health
@@ -201,10 +206,10 @@ Com o ambiente virtual ativo, na pasta do projeto:
 pytest -v
 ```
 
-Cada teste usa um banco SQLite temporário próprio, então o `workhub.db` nunca é alterado. A suíte cobre:
+Os testes usam **somente** o `TEST_DATABASE_URL` (branch `dev` do Neon): se ele estiver vazio ou igual ao `DATABASE_URL`, o pytest se recusa a rodar. Antes de cada teste as tabelas são esvaziadas, então o banco de produção nunca é tocado. A suíte cobre:
 
 - as rotas de unidades, salas, clientes, reservas e relatórios, com cada código de erro;
-- as regras do banco (CHECKs, UNIQUEs, chaves estrangeiras e trigger);
+- as regras do banco (CHECKs, UNIQUEs, chaves estrangeiras e exclusion constraint);
 - idempotência, cancelamento liberando o horário e status automático;
 - **concorrência com a API de verdade:** um processo `uvicorn` é iniciado e 20 threads disparam ao mesmo tempo a mesma reserva. Exatamente uma recebe 201, as outras 19 recebem 409 e o banco fica com uma única reserva. Esses testes levam cerca de 8 segundos.
 
@@ -212,21 +217,25 @@ Cada teste usa um banco SQLite temporário próprio, então o `workhub.db` nunca
 
 O risco central de um sistema de reservas é duas pessoas conseguirem a mesma sala no mesmo horário, ou um reenvio de requisição criar reservas duplicadas. Três mecanismos tratam isso, em camadas.
 
-### 1. `BEGIN IMMEDIATE`: checar e gravar numa operação só
+### 1. Transação + `SELECT ... FOR UPDATE`: checar e gravar numa operação só
 
-Um erro clássico é verificar "tem conflito?" e só depois inserir: entre uma coisa e outra, outra requisição pode inserir. O `POST /reservas` roda toda a lógica dentro de uma transação aberta com `BEGIN IMMEDIATE`, que adquire o **lock de escrita** do SQLite logo no início. Com isso:
+Um erro clássico é verificar "tem conflito?" e só depois inserir: entre uma coisa e outra, outra requisição pode inserir. O `POST /reservas` roda toda a lógica dentro de uma transação e, antes de validar, executa `SELECT ... FROM sala WHERE id = %s FOR UPDATE`, que **trava a linha da sala**. Com isso:
 
-- só uma requisição por vez executa o trecho "validar, checar conflito, inserir";
-- as outras esperam, até 5 segundos (`busy_timeout`), e só então começam, já enxergando o que a anterior gravou;
+- só uma requisição por vez, para a mesma sala, executa o trecho "validar, checar conflito, inserir" (salas diferentes não se bloqueiam);
+- as outras esperam o `COMMIT` da anterior e só então começam, já enxergando o que ela gravou;
 - se algo falhar no meio, a transação inteira sofre `ROLLBACK`.
 
-Cada requisição usa a **própria conexão**, aberta com `PRAGMA foreign_keys=ON`, `busy_timeout=5000` e `journal_mode=WAL` (no modo WAL, leituras não bloqueiam quem escreve).
+Cada requisição usa uma conexão do **pool** (`psycopg_pool`).
 
-### 2. Trigger anti-conflito: a última linha de defesa no banco
+### 2. Exclusion constraint: a última linha de defesa no banco
 
-A API checa o conflito antes de inserir, para devolver a mensagem certa. Mas a garantia final está no próprio banco: um `TRIGGER BEFORE INSERT` (e outro para `UPDATE`) em `reserva` recusa qualquer reserva não cancelada que se sobreponha a outra da mesma sala, usando a regra `inicio_a < fim_b E inicio_b < fim_a`. Assim, mesmo um acesso que não passe pela API (um script, outra versão do código) não consegue criar sobreposição. Se o trigger disparar, a API converte o erro em **409**. Um índice em `reserva(sala_id, inicio, fim)` mantém essa checagem rápida.
+A API checa o conflito antes de inserir, para devolver a mensagem certa. Mas a garantia final está no próprio banco:
 
-Para esse trigger e os `CHECK` (`fim > inicio`) funcionarem comparando texto direto no SQL, as datas são gravadas normalizadas no formato fixo `YYYY-MM-DDTHH:MM:SS`.
+```sql
+EXCLUDE USING gist (sala_id WITH =, tsrange(inicio, fim) WITH &&) WHERE (status <> 'CANCELADA')
+```
+
+Ela (extensão `btree_gist`) recusa qualquer reserva não cancelada cujo intervalo `[inicio, fim)` se sobreponha ao de outra da mesma sala. Reservas que apenas encostam (uma termina às 12:00, outra começa às 12:00) são permitidas, e canceladas não contam. Assim, mesmo um acesso que não passe pela API (um script, outra versão do código) não consegue criar sobreposição. Se a constraint disparar (erro `23P01`), a API converte em **409**. Os `CHECK` (`fim > inicio`, capacidade, status) e as chaves estrangeiras completam as regras no banco. As datas são `TIMESTAMP` sem fuso (horário de São Paulo).
 
 ### 3. `Idempotency-Key`: reenviar não duplica
 
@@ -234,7 +243,7 @@ Se o cliente perde a resposta (queda de rede, clique duplo) e reenvia o pedido, 
 
 - na primeira vez, a chave é gravada junto com a reserva, em uma coluna com `UNIQUE`;
 - se a chave já existir, a API devolve a reserva original com **200**, sem validar nem inserir nada;
-- se duas requisições com a mesma chave chegarem juntas, o `BEGIN IMMEDIATE` as coloca em fila: uma cria (201) e a outra recebe a reserva criada (200). O `UNIQUE` do banco cobre qualquer escapada, e a API converte a recusa em 409.
+- se duas requisições com a mesma chave chegarem juntas, o `FOR UPDATE` as coloca em fila: uma cria (201) e a outra recebe a reserva criada (200). Se mesmo assim o `UNIQUE` do banco recusar (`UniqueViolation`), a API busca e devolve a reserva existente com 200.
 
 ### Resultado
 
@@ -244,13 +253,26 @@ Os três mecanismos são verificados pelos testes de concorrência. Com 20 requi
 
 ```
 app/main.py        Instância FastAPI, CORS, criação das tabelas ao subir
-app/database.py    Esquema SQLite, conexão por requisição, trigger e índice
+app/database.py    Esquema PostgreSQL, pool de conexões, exclusion constraint e índices
 app/routers/       Uma rota por assunto: unidades, salas, clientes, reservas, relatórios, health
 app/schemas.py     Modelos de resposta
 app/frontend.py    Serve o front (../workhub-front) em /app
 app/errors.py      Erros sempre como {"detail": "..."}
-app/utils.py       Validação, datas e transação (BEGIN IMMEDIATE)
-seed.py            Dados iniciais (unidades, salas e clientes)
+app/utils.py       Validação, datas e transação
+seed.py            Dados iniciais (unidades, salas e clientes); --reset recria tudo
 tests/             Testes com pytest
 CLAUDE.md          Regras de negócio e contrato da API
 ```
+
+## Deploy
+
+Publicada no [Render](https://render.com) (Web Service, região Virginia) com o banco no Neon (AWS US East).
+
+- **Build command:** `pip install -r requirements.txt`
+- **Start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- **Variáveis de ambiente:**
+  - `DATABASE_URL`: connection string do Neon (produção)
+  - `CORS_ORIGINS`: origens permitidas separadas por vírgula (ex.: `https://henriquesarandy.github.io`); `http://localhost:5500` e `http://127.0.0.1:5500` já são permitidas por padrão
+  - `PYTHON_VERSION`: `3.12.7`
+- As tabelas são criadas automaticamente ao iniciar. Para deixar o banco de produção com os dados de exemplo: `python seed.py --reset` (com `DATABASE_URL` apontando para produção).
+- No plano gratuito a API "dorme" após alguns minutos sem uso; abra `/health` antes de uma apresentação para acordá-la.

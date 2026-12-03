@@ -1,11 +1,16 @@
 """Popula o banco com as mesmas unidades, salas e clientes do mock do front (js/mock-data.js).
 
 Uso (na pasta workhub-api, com o .venv ativo):
-    python seed.py
+    python seed.py            # insere o que falta (registros com o mesmo id são ignorados)
+    python seed.py --reset    # apaga TUDO (inclusive reservas) e recria os dados de exemplo
 
-Pode ser executado várias vezes: registros que já existem (mesmo id) são ignorados.
+Usa a DATABASE_URL do .env / do ambiente.
 """
-from app.database import connect, db_path, init_db
+import argparse
+
+from psycopg.conninfo import conninfo_to_dict
+
+from app.database import TABELAS, connect, database_url, init_db
 
 UNIDADES = [
     (1, "CINEHUB Paulista", "Av. Paulista, 1578", "São Paulo — SP"),
@@ -31,39 +36,48 @@ CLIENTES = [
     (6, "Eduardo Lacerda", "eduardo@lacerdatech.io", "(31) 99345-1188", "67.890.123/0001-45"),
 ]
 
+INSERTS = (
+    ("unidade", "INSERT INTO unidade (id, nome, endereco, cidade) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING", UNIDADES),
+    (
+        "sala",
+        "INSERT INTO sala (id, unidade_id, nome, capacidade, situacao, descricao)"
+        " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+        SALAS,
+    ),
+    (
+        "cliente",
+        "INSERT INTO cliente (id, nome, email, telefone, documento) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+        CLIENTES,
+    ),
+)
 
-def main() -> None:
+
+def main(reset: bool = False) -> None:
     init_db()  # garante que as tabelas existem
     conn = connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        novos = {}
-        for tabela, sql, linhas in (
-            ("unidade", "INSERT OR IGNORE INTO unidade (id, nome, endereco, cidade) VALUES (?, ?, ?, ?)", UNIDADES),
-            (
-                "sala",
-                "INSERT OR IGNORE INTO sala (id, unidade_id, nome, capacidade, situacao, descricao)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                SALAS,
-            ),
-            (
-                "cliente",
-                "INSERT OR IGNORE INTO cliente (id, nome, email, telefone, documento) VALUES (?, ?, ?, ?, ?)",
-                CLIENTES,
-            ),
-        ):
-            novos[tabela] = sum(conn.execute(sql, linha).rowcount for linha in linhas)
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
+        with conn.transaction():
+            if reset:
+                conn.execute(f"TRUNCATE {', '.join(TABELAS)} RESTART IDENTITY CASCADE")
+            novos = {}
+            for tabela, sql, linhas in INSERTS:
+                novos[tabela] = sum(conn.execute(sql, linha).rowcount for linha in linhas)
+            # Ids foram inseridos à mão: avança as sequências para o próximo POST não colidir.
+            for tabela in TABELAS:
+                conn.execute(
+                    f"SELECT setval(pg_get_serial_sequence('{tabela}', 'id'), COALESCE((SELECT MAX(id) FROM {tabela}), 1),"
+                    f" (SELECT COUNT(*) > 0 FROM {tabela}))"
+                )
     finally:
         conn.close()
 
-    print(f"Banco: {db_path()}")
+    host = conninfo_to_dict(database_url()).get("host", "?")
+    print(f"Banco: {host}" + ("  (--reset: tudo apagado e recriado)" if reset else ""))
     for tabela, qtd in novos.items():
         print(f"  {tabela}: {qtd} inserido(s)")
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--reset", action="store_true", help="apaga tudo (inclusive reservas) e recria os dados de exemplo")
+    main(ap.parse_args().reset)

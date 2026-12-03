@@ -1,7 +1,7 @@
-import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends
+from psycopg import Connection
 
 from ..database import get_db
 from ..errors import erro
@@ -12,22 +12,21 @@ router = APIRouter(prefix="/unidades", tags=["Unidades"])
 
 
 @router.get("", response_model=list[Unidade])
-def listar_unidades(conn: sqlite3.Connection = Depends(get_db)):
+def listar_unidades(conn: Connection = Depends(get_db)):
     return [unidade_dict(r) for r in conn.execute("SELECT * FROM unidade ORDER BY id")]
 
 
 @router.post("", status_code=201, response_model=Unidade)
-def criar_unidade(body: Any = Body(default=None), conn: sqlite3.Connection = Depends(get_db)):
+def criar_unidade(body: Any = Body(default=None), conn: Connection = Depends(get_db)):
     body = corpo(body)
     obrigatorios(body, ["nome", "endereco", "cidade"])
     nome = str(body["nome"]).strip()
     with transaction(conn):
-        # O UNIQUE do banco só ignora maiúsculas/minúsculas em ASCII; aqui cobrimos acentos também.
+        # Checagem em Python (cobre acentos); o índice único em lower(nome) do banco é a garantia final.
         if any(r["nome"].lower() == nome.lower() for r in conn.execute("SELECT nome FROM unidade")):
             raise erro(409, "Já existe uma unidade com este nome.")
-        cur = conn.execute(
-            "INSERT INTO unidade (nome, endereco, cidade) VALUES (?, ?, ?)",
+        row = conn.execute(
+            "INSERT INTO unidade (nome, endereco, cidade) VALUES (%s, %s, %s) RETURNING *",
             (nome, str(body["endereco"]).strip(), str(body["cidade"]).strip()),
-        )
-        row = conn.execute("SELECT * FROM unidade WHERE id = ?", (cur.lastrowid,)).fetchone()
+        ).fetchone()
     return unidade_dict(row)

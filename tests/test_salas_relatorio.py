@@ -144,14 +144,11 @@ def test_relatorio_contagens_horas_e_ordem(client, duas_salas):
 
 
 def test_relatorio_realizadas(client, duas_salas):
-    import sqlite3
-
-    from app.database import db_path
+    from tests.helpers import envelhecer
 
     reservar(client, 1, slot(duas_salas["dia"], 8, 1))
     reservar(client, 1, slot(duas_salas["dia"], 10, 1))
-    with sqlite3.connect(db_path()) as c:
-        c.execute("UPDATE reserva SET inicio='2020-01-01T10:00:00', fim='2020-01-01T12:00:00' WHERE id=1")
+    envelhecer(1)
     linha = client.get("/relatorios/reservas").json()[0]
     assert (linha["total_reservas"], linha["agendadas"], linha["realizadas"]) == (2, 1, 1)
     assert linha["horas_reservadas"] == 3  # 2 h + 1 h

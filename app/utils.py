@@ -1,24 +1,17 @@
 """Funções auxiliares compartilhadas pelos routers."""
 import math
-import sqlite3
-from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Optional
+
+from psycopg import Connection
 
 from .errors import erro
 
 
-@contextmanager
-def transaction(conn: sqlite3.Connection):
-    """BEGIN IMMEDIATE trava a escrita: checagem de conflito + INSERT ficam atômicos."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    else:
-        conn.execute("COMMIT")
+def transaction(conn: Connection):
+    """Abre uma transação (COMMIT ao sair, ROLLBACK se der erro). Combine com SELECT ... FOR UPDATE
+    para que checagem de conflito + INSERT fiquem atômicos."""
+    return conn.transaction()
 
 
 # ---------------- Validação de entrada ----------------
@@ -77,28 +70,34 @@ def parse_dt(v: Any) -> Optional[datetime]:
     return d
 
 
-def norm(d: datetime) -> str:
-    return d.replace(microsecond=0).isoformat()
+def norm(d: datetime) -> datetime:
+    """Datas vão para o banco (TIMESTAMP sem fuso) sem microssegundos."""
+    return d.replace(microsecond=0)
+
+
+def iso(d: Optional[datetime]) -> Optional[str]:
+    """TIMESTAMP do banco -> texto ISO da API (YYYY-MM-DDTHH:MM:SS)."""
+    return d.replace(microsecond=0).isoformat() if d else None
 
 
 def periodo_sql(inicio: Optional[datetime], fim: Optional[datetime]) -> tuple[str, list]:
     """Reserva entra se fim_reserva > inicio e inicio_reserva < fim (cada limite só se informado)."""
     sql, params = "", []
     if inicio:
-        sql += " AND fim > ?"
+        sql += " AND fim > %s"
         params.append(norm(inicio))
     if fim:
-        sql += " AND inicio < ?"
+        sql += " AND inicio < %s"
         params.append(norm(fim))
     return sql, params
 
 
 # ---------------- Linhas do banco -> dicionários da API ----------------
-def unidade_dict(r: sqlite3.Row) -> dict:
+def unidade_dict(r: dict) -> dict:
     return {"id": r["id"], "nome": r["nome"], "endereco": r["endereco"], "cidade": r["cidade"]}
 
 
-def sala_dict(r: sqlite3.Row) -> dict:
+def sala_dict(r: dict) -> dict:
     return {
         "id": r["id"],
         "unidade_id": r["unidade_id"],
@@ -109,7 +108,7 @@ def sala_dict(r: sqlite3.Row) -> dict:
     }
 
 
-def cliente_dict(r: sqlite3.Row) -> dict:
+def cliente_dict(r: dict) -> dict:
     return {
         "id": r["id"],
         "nome": r["nome"],
@@ -119,18 +118,18 @@ def cliente_dict(r: sqlite3.Row) -> dict:
     }
 
 
-def reserva_dict(r: sqlite3.Row) -> dict:
+def reserva_dict(r: dict) -> dict:
     return {
         "id": r["id"],
         "codigo": r["codigo"],
         "cliente_id": r["cliente_id"],
         "sala_id": r["sala_id"],
-        "inicio": r["inicio"],
-        "fim": r["fim"],
+        "inicio": iso(r["inicio"]),
+        "fim": iso(r["fim"]),
         "participantes": r["participantes"],
         "status": r["status"],
-        "criado_em": r["criado_em"],
-        "cancelado_em": r["cancelado_em"],
+        "criado_em": iso(r["criado_em"]),
+        "cancelado_em": iso(r["cancelado_em"]),
     }
 
 
@@ -139,5 +138,5 @@ def codigo_reserva(id_: int) -> str:
     return "CH-" + str(100000 + id_ * 7919)[-6:]
 
 
-def buscar_reserva(conn: sqlite3.Connection, id_: int) -> Optional[sqlite3.Row]:
-    return conn.execute("SELECT * FROM reserva WHERE id = ?", (id_,)).fetchone()
+def buscar_reserva(conn: Connection, id_: int) -> Optional[dict]:
+    return conn.execute("SELECT * FROM reserva WHERE id = %s", (id_,)).fetchone()

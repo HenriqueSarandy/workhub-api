@@ -1,11 +1,11 @@
 """Rotas de reservas: sucesso e erros, na ordem de validação do mock-api.js."""
-import sqlite3
 from datetime import datetime, timedelta
 
 import pytest
 
-from app.database import db_path, get_db
+from app.database import get_db, get_pool
 from app.main import app
+from tests.helpers import envelhecer
 from tests.test_api import cenario, post_reserva, slot  # noqa: F401  (cenario é fixture)
 
 CONFLITO = "Conflito de horário: já existe uma reserva ativa para esta sala no período solicitado."
@@ -115,44 +115,53 @@ def test_horarios_que_encostam_nao_conflitam(client, cenario):
     assert post_reserva(client, 1, 1, slot(cenario["dia"], 8, 2)).status_code == 201
 
 
-class ConexaoCega(sqlite3.Connection):
-    """Finge que as checagens prévias da API não encontram nada, como numa corrida entre requisições."""
+class ConexaoCega:
+    """Finge que as checagens prévias da API não encontram nada, como numa corrida entre requisições.
 
-    def execute(self, sql, *args):
+    As duas primeiras buscas pela idempotency_key (antes e depois do FOR UPDATE) e a checagem de conflito
+    voltam vazias; assim quem recusa é o banco (exclusion constraint / UNIQUE), e a terceira busca (depois
+    da recusa) enxerga a reserva original.
+    """
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._buscas_de_chave = 0
+
+    def __getattr__(self, nome):
+        return getattr(self._conn, nome)
+
+    def execute(self, sql, *args, **kw):
         if "WHERE idempotency_key" in sql:
-            sql += " AND 0"
-        elif "status != 'CANCELADA' AND inicio < ?" in sql:
-            sql += " AND 0"
-        return super().execute(sql, *args)
+            self._buscas_de_chave += 1
+            if self._buscas_de_chave <= 2:
+                sql += " AND false"
+        elif "status <> 'CANCELADA' AND inicio < %s" in sql:
+            sql += " AND false"
+        return self._conn.execute(sql, *args, **kw)
 
 
 @pytest.fixture()
 def corrida(client):
     def get_db_cego():
-        conn = sqlite3.connect(db_path(), timeout=5, isolation_level=None, factory=ConexaoCega)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        try:
-            yield conn
-        finally:
-            conn.close()
+        with get_pool().connection() as conn:
+            yield ConexaoCega(conn)
 
     app.dependency_overrides[get_db] = get_db_cego
     yield
     app.dependency_overrides.clear()
 
 
-def test_trigger_do_banco_vira_409(client, cenario, corrida):
+def test_exclusion_constraint_do_banco_vira_409(client, cenario, corrida):
     criar(client, cenario, slot(cenario["dia"], 10, 2))
-    r = post_reserva(client, 1, 1, slot(cenario["dia"], 11, 2))  # a API não vê o conflito; o trigger recusa
+    r = post_reserva(client, 1, 1, slot(cenario["dia"], 11, 2))  # a API não vê o conflito; a exclusion constraint recusa
     assert (r.status_code, r.json()) == (409, {"detail": CONFLITO})
     assert len(client.get("/reservas").json()) == 1
 
 
-def test_unique_da_idempotency_key_vira_409(client, cenario, corrida):
-    criar(client, cenario, slot(cenario["dia"], 10), chave="dup")
+def test_unique_da_idempotency_key_devolve_a_reserva_existente_200(client, cenario, corrida):
+    original = criar(client, cenario, slot(cenario["dia"], 10), chave="dup")
     r = post_reserva(client, 1, 1, slot(cenario["dia"], 14), chave="dup")  # a API não vê a chave; o UNIQUE recusa
-    assert (r.status_code, r.json()) == (409, {"detail": "Já existe uma reserva com esta chave de idempotência."})
+    assert (r.status_code, r.json()) == (200, original)
     assert len(client.get("/reservas").json()) == 1
 
 
@@ -179,8 +188,7 @@ def test_cancelar_duas_vezes_409(client, cenario):
 
 def test_cancelar_realizada_409(client, cenario):
     criar(client, cenario)
-    with sqlite3.connect(db_path()) as c:  # envelhece a reserva: fim no passado
-        c.execute("UPDATE reserva SET inicio='2020-01-01T10:00:00', fim='2020-01-01T12:00:00' WHERE id=1")
+    envelhecer(1)  # fim no passado
     r = client.patch("/reservas/1/cancelar")
     assert (r.status_code, r.json()) == (409, {"detail": "Reservas realizadas não podem ser canceladas."})
 
@@ -252,9 +260,7 @@ def test_reservas_do_cliente(client, cenario):
 def test_agendada_vencida_vira_realizada_antes_de_cada_consulta(client, cenario):
     criar(client, cenario, slot(cenario["dia"], 10))
     criar(client, cenario, slot(cenario["dia"] + 1, 10))
-    with sqlite3.connect(db_path()) as c:
-        c.execute("UPDATE reserva SET inicio='2020-01-01T10:00:00', fim='2020-01-01T12:00:00' WHERE id=1")
-        assert c.execute("SELECT status FROM reserva WHERE id=1").fetchone()[0] == "AGENDADA"
+    envelhecer(1)
 
     assert client.get("/reservas/1").json()["status"] == "REALIZADA"
     assert client.get("/reservas/2").json()["status"] == "AGENDADA"

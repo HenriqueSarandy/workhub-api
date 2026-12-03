@@ -1,7 +1,7 @@
-import sqlite3
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends
+from psycopg import Connection
 
 from ..database import get_db
 from ..errors import erro
@@ -24,27 +24,27 @@ router = APIRouter(prefix="/salas", tags=["Salas"])
 
 
 @router.get("", response_model=list[Sala])
-def listar_salas(conn: sqlite3.Connection = Depends(get_db)):
+def listar_salas(conn: Connection = Depends(get_db)):
     return [sala_dict(r) for r in conn.execute("SELECT * FROM sala ORDER BY id")]
 
 
 @router.post("", status_code=201, response_model=Sala)
-def criar_sala(body: Any = Body(default=None), conn: sqlite3.Connection = Depends(get_db)):
+def criar_sala(body: Any = Body(default=None), conn: Connection = Depends(get_db)):
     body = corpo(body)
     obrigatorios(body, ["unidade_id", "nome", "capacidade"])
     with transaction(conn):
         unidade_id = inteiro(body["unidade_id"])
-        if unidade_id is None or not conn.execute("SELECT 1 FROM unidade WHERE id = ?", (unidade_id,)).fetchone():
+        if unidade_id is None or not conn.execute("SELECT 1 FROM unidade WHERE id = %s", (unidade_id,)).fetchone():
             raise erro(404, "Unidade não encontrada.")
         capacidade = inteiro(body["capacidade"])
         if capacidade is None or capacidade < 1:
             raise erro(422, "A capacidade deve ser um número inteiro maior que zero.")
         situacao = "INDISPONIVEL" if body.get("situacao") == "INDISPONIVEL" else "DISPONIVEL"
-        cur = conn.execute(
-            "INSERT INTO sala (unidade_id, nome, capacidade, situacao, descricao) VALUES (?, ?, ?, ?, ?)",
+        row = conn.execute(
+            "INSERT INTO sala (unidade_id, nome, capacidade, situacao, descricao) VALUES (%s, %s, %s, %s, %s)"
+            " RETURNING *",
             (unidade_id, str(body["nome"]).strip(), capacidade, situacao, body.get("descricao") or ""),
-        )
-        row = conn.execute("SELECT * FROM sala WHERE id = ?", (cur.lastrowid,)).fetchone()
+        ).fetchone()
     return sala_dict(row)
 
 
@@ -55,7 +55,7 @@ def salas_disponiveis(
     fim: Optional[str] = None,
     participantes: Optional[str] = None,
     unidade_id: Optional[str] = None,
-    conn: sqlite3.Connection = Depends(get_db),
+    conn: Connection = Depends(get_db),
 ):
     ini, fi = parse_dt(q(inicio)), parse_dt(q(fim))
     if not ini or not fi:
@@ -66,14 +66,14 @@ def salas_disponiveis(
     sql = "SELECT s.* FROM sala s WHERE s.situacao = 'DISPONIVEL'"
     params: list = []
     if q(unidade_id):
-        sql += " AND CAST(s.unidade_id AS TEXT) = ?"
+        sql += " AND CAST(s.unidade_id AS TEXT) = %s"
         params.append(q(unidade_id))
     if qtd:
-        sql += " AND s.capacidade >= ?"
+        sql += " AND s.capacidade >= %s"
         params.append(qtd)
     sql += (
         " AND NOT EXISTS (SELECT 1 FROM reserva r WHERE r.sala_id = s.id AND r.status != 'CANCELADA'"
-        " AND r.inicio < ? AND ? < r.fim) ORDER BY s.id"
+        " AND r.inicio < %s AND %s < r.fim) ORDER BY s.id"
     )
     params += [norm(fi), norm(ini)]
     return [sala_dict(r) for r in conn.execute(sql, params)]
@@ -84,12 +84,12 @@ def reservas_da_sala(
     sala_id: int,
     inicio: Optional[str] = None,
     fim: Optional[str] = None,
-    conn: sqlite3.Connection = Depends(get_db),
+    conn: Connection = Depends(get_db),
 ):
-    if not conn.execute("SELECT 1 FROM sala WHERE id = ?", (sala_id,)).fetchone():
+    if not conn.execute("SELECT 1 FROM sala WHERE id = %s", (sala_id,)).fetchone():
         raise erro(404, "Sala não encontrada.")
     filtro, params = periodo_sql(parse_dt(q(inicio)), parse_dt(q(fim)))
     rows = conn.execute(
-        f"SELECT * FROM reserva WHERE sala_id = ?{filtro} ORDER BY inicio ASC, id ASC", [sala_id, *params]
+        f"SELECT * FROM reserva WHERE sala_id = %s{filtro} ORDER BY inicio ASC, id ASC", [sala_id, *params]
     )
     return [reserva_dict(r) for r in rows]
